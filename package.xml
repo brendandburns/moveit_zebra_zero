@@ -48,6 +48,7 @@
   <exec_depend>rosidl_runtime_py</exec_depend>
   <exec_depend>moveit_msgs</exec_depend>
   <exec_depend>geometry_msgs</exec_depend>
+  <exec_depend>shape_msgs</exec_depend>
   <exec_depend>control_msgs</exec_depend>
   <exec_depend>ros2cli</exec_depend>
   <exec_depend>ros2service</exec_depend>

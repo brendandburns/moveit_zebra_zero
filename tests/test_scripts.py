@@ -145,6 +145,15 @@ def cartesian_plan_request():
     )
 
 
+def motion_plan_request():
+    return SimpleNamespace(motion_plan_request=SimpleNamespace(
+        start_state=SimpleNamespace(is_diff=False),
+        group_name="", pipeline_id="", planner_id="", num_planning_attempts=0,
+        allowed_planning_time=0.0, max_velocity_scaling_factor=0.0,
+        max_acceleration_scaling_factor=0.0, goal_constraints=[],
+    ))
+
+
 def trajectory_goal():
     return SimpleNamespace(trajectory=None, controller_names=[])
 
@@ -205,10 +214,11 @@ class CartesianMotionTests(unittest.TestCase):
         )
         self.node = Mock()
         planner_type = SimpleNamespace(Request=cartesian_plan_request)
+        motion_type = SimpleNamespace(Request=motion_plan_request)
         fk_type = SimpleNamespace(Request=fk_request)
         execute_type = SimpleNamespace(Goal=trajectory_goal)
         self.node.create_client.side_effect = lambda service, name: (
-            self.planner if service is planner_type else self.fk_client
+            self.fk_client if service is fk_type else self.planner
         )
         self.action_client = Mock(return_value=self.executor)
         self.ros = Mock()
@@ -221,10 +231,20 @@ class CartesianMotionTests(unittest.TestCase):
             "moveit_msgs": SimpleNamespace(),
             "moveit_msgs.msg": SimpleNamespace(
                 MoveItErrorCodes=SimpleNamespace(SUCCESS=self.SUCCESS),
+                Constraints=lambda: SimpleNamespace(position_constraints=[], orientation_constraints=[]),
+                PositionConstraint=lambda: SimpleNamespace(
+                    header=SimpleNamespace(frame_id=""),
+                    constraint_region=SimpleNamespace(primitives=[], primitive_poses=[]),
+                ),
+                OrientationConstraint=lambda: SimpleNamespace(header=SimpleNamespace(frame_id="")),
             ),
             "moveit_msgs.action": SimpleNamespace(ExecuteTrajectory=execute_type),
             "moveit_msgs.srv": SimpleNamespace(
-                GetCartesianPath=planner_type, GetPositionFK=fk_type,
+                GetCartesianPath=planner_type, GetPositionFK=fk_type, GetMotionPlan=motion_type,
+            ),
+            "shape_msgs": SimpleNamespace(),
+            "shape_msgs.msg": SimpleNamespace(
+                SolidPrimitive=type("SolidPrimitive", (), {"SPHERE": 2}),
             ),
         })
         self.modules.start()
@@ -239,7 +259,7 @@ class CartesianMotionTests(unittest.TestCase):
 
     def test_default_request_previews_before_confirming_and_executes_arm_controller(self):
         def confirm_after_preview():
-            self.assertIn("'fraction': 1.0", stdout.getvalue())
+            self.assertIn("'planned_waypoints': 2", stdout.getvalue())
             self.assertIn("Joints (rad)", stdout.getvalue())
             self.assertIn("first_joint=0.1000", stdout.getvalue())
             self.assertIn("0.4000, 0.0000, 0.5000", stdout.getvalue())
@@ -306,7 +326,8 @@ class CartesianMotionTests(unittest.TestCase):
         self.assertEqual((request.max_step, request.jump_threshold), (0.02, 1.5))
         output_records = [json.loads(line) for line in output.splitlines()]
         self.assertEqual(output_records, [
-            {"fraction": 1.0},
+            {"fraction": 1.0, "planned_waypoints": 2},
+            {"displayed_waypoints": 2},
             {"waypoint": 1,
              "joints": {"first_joint": 0.1, "second_joint": 0.2},
              "position": {"x": 0.4, "y": 0.0, "z": 0.5},
@@ -321,6 +342,106 @@ class CartesianMotionTests(unittest.TestCase):
         self.assertEqual(self.executor.send_goal_async.call_args.args[0].controller_names,
                          ["custom_controller"])
         self.fk_client.wait_for_service.assert_called_once_with(timeout_sec=3.0)
+
+    def test_all_planned_waypoints_are_displayed_without_a_point_limit(self):
+        point_count = 128
+        self.path.joint_trajectory.points = [
+            SimpleNamespace(positions=[float(index), float(index + 1)])
+            for index in range(point_count)
+        ]
+        result, output, _ = self.run_cartesian(["0.4,0,0.5"])
+        self.assertEqual(result, 0)
+        self.assertEqual(self.fk_client.call_async.call_count, point_count)
+        self.assertIn(f"'planned_waypoints': {point_count}", output)
+        self.assertIn(f"'displayed_waypoints': {point_count}", output)
+        rows = [line for line in output.splitlines() if line.startswith("| ")]
+        self.assertEqual(len(rows), point_count + 1)
+        self.assertTrue(rows[1].startswith("| 1 "))
+        self.assertTrue(rows[-1].startswith(f"| {point_count} "))
+
+    def test_ompl_modes_request_pose_goal_and_preserve_preview_and_execution(self):
+        for mode, planner_id in (("rrt", "RRT"), ("ompl", ""), ("ompl", "RRTConnect")):
+            with self.subTest(mode=mode, planner_id=planner_id):
+                self.planner.reset_mock()
+                self.executor.reset_mock()
+                self.planner.call_async.return_value.result.return_value = SimpleNamespace(
+                    motion_plan_response=SimpleNamespace(
+                        error_code=SimpleNamespace(val=self.SUCCESS), trajectory=self.path,
+                    ),
+                )
+                arguments = [
+                    "1,2,3", "--planner", mode, "--frame", "world", "--link", "tool",
+                    "--rotation", "0,0,2,2", "--planning-time", "3",
+                ]
+                if mode == "ompl" and planner_id:
+                    arguments += ["--planner-id", planner_id]
+                result, output, prompt = self.run_cartesian(arguments, confirmation="yes")
+                self.assertEqual(result, 0)
+                self.node.create_client.assert_any_call(
+                    sys.modules["moveit_msgs.srv"].GetMotionPlan, "/plan_kinematic_path",
+                )
+                request = self.planner.call_async.call_args.args[0].motion_plan_request
+                self.assertTrue(request.start_state.is_diff)
+                self.assertEqual((request.group_name, request.pipeline_id, request.planner_id),
+                                 ("arm", "ompl", planner_id))
+                self.assertEqual((request.num_planning_attempts, request.allowed_planning_time),
+                                 (1, 3.0))
+                goal = request.goal_constraints[0]
+                position = goal.position_constraints[0]
+                orientation = goal.orientation_constraints[0]
+                self.assertEqual((position.header.frame_id, position.link_name), ("world", "tool"))
+                self.assertEqual(position.constraint_region.primitives[0].dimensions, [0.001])
+                self.assertEqual(position.constraint_region.primitives[0].type, 2)
+                self.assertEqual(position.weight, 1.0)
+                self.assertEqual(vars(position.constraint_region.primitive_poses[0].position),
+                                 {"x": 1.0, "y": 2.0, "z": 3.0})
+                self.assertEqual((orientation.header.frame_id, orientation.link_name),
+                                 ("world", "tool"))
+                self.assertAlmostEqual(orientation.orientation.z, 2 ** -0.5)
+                self.assertAlmostEqual(orientation.orientation.w, 2 ** -0.5)
+                self.assertEqual((orientation.absolute_x_axis_tolerance,
+                                  orientation.absolute_y_axis_tolerance,
+                                  orientation.absolute_z_axis_tolerance), (0.01, 0.01, 0.01))
+                self.assertEqual(orientation.weight, 1.0)
+                self.assertIn("Joints (rad)", output)
+                self.assertNotIn("'fraction'", output)
+                prompt.assert_called_once()
+                self.assertIs(self.executor.send_goal_async.call_args.args[0].trajectory, self.path)
+
+    def test_ompl_planning_failure_never_previews_or_executes(self):
+        self.planner.call_async.return_value.result.return_value = SimpleNamespace(
+            motion_plan_response=SimpleNamespace(error_code=SimpleNamespace(val=-1)),
+        )
+        result, output, prompt = self.run_cartesian(["0,0,0", "--planner", "rrt"], "yes")
+        self.assertEqual(result, 1)
+        self.assertEqual(output, "")
+        prompt.assert_not_called()
+        self.fk_client.call_async.assert_not_called()
+        self.action_client.assert_not_called()
+
+    def test_ompl_service_override_and_declined_execution(self):
+        self.planner.call_async.return_value.result.return_value = SimpleNamespace(
+            motion_plan_response=SimpleNamespace(
+                error_code=SimpleNamespace(val=self.SUCCESS), trajectory=self.path,
+            ),
+        )
+        result, _, _ = self.run_cartesian([
+            "0,0,0", "--planner", "ompl", "--service", "/custom_planning",
+        ], confirmation="n")
+        self.assertEqual(result, 0)
+        self.node.create_client.assert_any_call(
+            sys.modules["moveit_msgs.srv"].GetMotionPlan, "/custom_planning",
+        )
+        self.action_client.assert_not_called()
+
+    def test_ompl_timeout_never_previews_or_executes(self):
+        self.planner.call_async.return_value.done.return_value = False
+        result, output, prompt = self.run_cartesian(["0,0,0", "--planner", "ompl"], "yes")
+        self.assertEqual(result, 1)
+        self.assertEqual(output, "")
+        prompt.assert_not_called()
+        self.fk_client.call_async.assert_not_called()
+        self.action_client.assert_not_called()
 
     def test_declining_never_sends_execution_action(self):
         for answer in ("", "n", "no", "nope"):
@@ -344,6 +465,7 @@ class CartesianMotionTests(unittest.TestCase):
                 prompt.assert_not_called()
                 self.executor.send_goal_async.assert_not_called()
                 self.assertEqual(output.getvalue(), "")
+                self.assertNotIn("Joints (rad)", output.getvalue())
         self.node.destroy_node.assert_called()
         self.ros.shutdown.assert_called()
 
@@ -353,7 +475,8 @@ class CartesianMotionTests(unittest.TestCase):
                 contextlib.redirect_stdout(io.StringIO()) as output, \
                 patch("builtins.input") as prompt:
             self.assertEqual(cartesian_motion.main(["0.4,0,0.5"]), 1)
-        self.assertEqual(output.getvalue(), "")
+        self.assertIn("'planned_waypoints': 2", output.getvalue())
+        self.assertNotIn("Joints (rad)", output.getvalue())
         prompt.assert_not_called()
         self.action_client.assert_not_called()
 
@@ -379,6 +502,10 @@ class CartesianMotionTests(unittest.TestCase):
             ["0,0,0", "--max-step", "0"],
             ["0,0,0", "--jump-threshold", "-1"],
             ["0,0,0", "--output", "invalid"],
+            ["0,0,0", "--planner", "cartesian", "--planner-id", "RRT"],
+            ["0,0,0", "--planner", "rrt", "--planner-id", "RRT"],
+            ["0,0,0", "--planner", "ompl", "--planner-id", ""],
+            ["0,0,0", "--planner", "ompl", "--planning-time", "0"],
         ):
             with self.subTest(arguments=arguments), \
                     contextlib.redirect_stderr(io.StringIO()), \
@@ -386,6 +513,36 @@ class CartesianMotionTests(unittest.TestCase):
                 cartesian_motion.main(arguments)
             self.assertEqual(error.exception.code, 2)
         self.node.create_client.assert_not_called()
+
+
+class PlanningLaunchTests(unittest.TestCase):
+    def test_move_group_launches_register_ompl_planners_for_arm(self):
+        for launch_file, launch_generator in (
+            ("move_group.launch.py", "generate_move_group_launch"),
+            ("demo.launch.py", "generate_demo_launch"),
+        ):
+            for existing in (None, ["custom"]):
+                with self.subTest(launch_file=launch_file, existing=existing):
+                    ompl = {"planner_configs": {"RRT": {}, "RRTConnect": {}, "PRM": {}}}
+                    if existing is not None:
+                        ompl["arm"] = {"planner_configs": existing}
+                    config = SimpleNamespace(planning_pipelines={"ompl": ompl})
+                    builder = Mock()
+                    builder.return_value.to_moveit_configs.return_value = config
+                    generate = Mock(return_value="launch")
+                    modules = {
+                        "moveit_configs_utils": SimpleNamespace(MoveItConfigsBuilder=builder),
+                        "moveit_configs_utils.launches": SimpleNamespace(**{launch_generator: generate}),
+                    }
+                    path = Path(__file__).resolve().parents[1] / "launch" / launch_file
+                    with patch.dict(sys.modules, modules):
+                        launch = runpy.run_path(str(path))
+                        self.assertEqual(launch["generate_launch_description"](), "launch")
+                    self.assertEqual(
+                        ompl["arm"]["planner_configs"],
+                        existing if existing is not None else ["RRT", "RRTConnect", "PRM"],
+                    )
+                    generate.assert_called_once_with(config)
 
 
 class ServiceTests(unittest.TestCase):
