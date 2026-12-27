@@ -15,7 +15,7 @@ def main(argv=None):
     request.fk_link_names = [args.link]
     request.robot_state.joint_state.name = JOINT_NAMES.copy()
     request.robot_state.joint_state.position = args.joints
-    return call_kinematics(GetPositionFK, request, args.service, args.timeout)
+    return call_kinematics(GetPositionFK, request, args.service, args.timeout, args.output)
 
 
 if __name__ == "__main__":

@@ -36,7 +36,7 @@ def main(argv=None):
     if args.seed is not None:
         ik.robot_state.joint_state.name = JOINT_NAMES.copy()
         ik.robot_state.joint_state.position = args.seed
-    return call_kinematics(GetPositionIK, request, args.service, args.timeout)
+    return call_kinematics(GetPositionIK, request, args.service, args.timeout, args.output)
 
 
 if __name__ == "__main__":

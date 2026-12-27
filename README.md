@@ -5,6 +5,26 @@ All scripts use Python 3 and are installed for `ros2 run moveit_zebra_zero`.
 The servo helpers retain their ROS 2 CLI commands and require a running Servo
 node. The kinematics clients require MoveIt's `move_group` node.
 
+## Output formats
+
+Every command accepts `--output pretty|json|oneline`; the default is `pretty`.
+`pretty` prints readable Python-style structures, `json` emits JSON objects,
+and `oneline` emits a single `key=value` line with JSON-encoded values.
+JSON output is newline-delimited: each line is a separate JSON object, including
+for commands that run continuously. Errors and ROS logging are written to stderr.
+
+The FK and IK results contain the complete ROS response fields. The Servo
+helpers that wrap the ROS CLI report each line of its output as an `output`
+string (they do not parse it into ROS fields). `servo_status.py` first emits a
+`code` and `description` object, then emits the pause-topic output lines. The
+MoveIt example client emits events and the initial pose. ROS libraries and
+external tools may still write their own diagnostics.
+
+```console
+ros2 run moveit_zebra_zero forward_kinematics.py 0,0,0,0,0,0 --output json
+ros2 run moveit_zebra_zero servo_twist.py --output oneline --once
+```
+
 ## Servo helpers
 
 The former `.sh` scripts are now `.py` scripts with the same base names:
@@ -52,6 +72,6 @@ For positional lists beginning with a minus sign, use `--` before the list
 (after any options), for example `forward_kinematics.py -- -0.1,0,0,0,0,0`.
 For option lists beginning with a minus sign, use `=`, for example
 `--rotation=-0.7071,0,0,0.7071` or `--seed=-0.1,0,0,0,0,0`.
-Successful calls print the full ROS response, including the FK pose or IK joint
-solution. Invalid input, unavailable services, timeouts, and MoveIt failure codes
-exit nonzero.
+Successful calls print the full ROS response fields, including the FK pose or IK
+joint solution. Invalid input, unavailable services, timeouts, and MoveIt failure
+codes exit nonzero.
