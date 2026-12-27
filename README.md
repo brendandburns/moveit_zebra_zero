@@ -75,3 +75,27 @@ For option lists beginning with a minus sign, use `=`, for example
 Successful calls print the full ROS response fields, including the FK pose or IK
 joint solution. Invalid input, unavailable services, timeouts, and MoveIt failure
 codes exit nonzero.
+
+## Cartesian motion
+
+`cartesian_motion.py` plans a straight Cartesian path from the current robot
+state to a target position in metres. Rotation is an optional quaternion in
+`x,y,z,w` order and defaults to `0,0,0,1`. The script displays the complete path
+as a table with one row per trajectory waypoint: joint values in radians and
+the end-effector position and orientation computed with forward kinematics.
+Only after this preview does it ask for confirmation. Only `y` or `yes` executes
+the path; all other input, including an empty response, cancels. Incomplete
+paths or FK failures are never executed.
+Execution uses MoveIt's trajectory execution action and the configured default
+`trajectory_controller`.
+
+```console
+ros2 run moveit_zebra_zero cartesian_motion.py 0.4,0,0.5
+ros2 run moveit_zebra_zero cartesian_motion.py 0.4,0,0.5 --rotation 0,0,0,1 --output json
+```
+
+The defaults are frame `base_link`, group `arm`, end-effector link `sixth_link`,
+Cartesian step `0.01` metres, collision checking enabled, and disabled joint
+jump threshold (`0`). Override them with `--frame`, `--group`, `--link`,
+`--max-step`, `--jump-threshold`, `--service`, `--fk-service`,
+`--execute-action`, and `--controller` as needed.

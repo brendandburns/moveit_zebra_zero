@@ -23,6 +23,7 @@ install(PROGRAMS
   scripts/servo_twist.py
   scripts/forward_kinematics.py
   scripts/inverse_kinematics.py
+  scripts/cartesian_motion.py
   DESTINATION lib/${PROJECT_NAME}
 )
 install(FILES scripts/robot_cli.py DESTINATION lib/${PROJECT_NAME})

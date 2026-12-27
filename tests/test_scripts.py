@@ -18,6 +18,7 @@ import forward_kinematics
 import inverse_kinematics
 import robot_cli
 import servo_status
+import cartesian_motion
 
 
 def robot_state():
@@ -133,6 +134,258 @@ class KinematicsTests(unittest.TestCase):
                     with patch.object(module, "call_kinematics", return_value=0) as call:
                         module.main([values, "--output", output_format])
                     self.assertEqual(call.call_args.args[-1], output_format)
+
+
+def cartesian_plan_request():
+    return SimpleNamespace(
+        header=SimpleNamespace(frame_id=""),
+        start_state=SimpleNamespace(is_diff=False),
+        group_name="", link_name="", waypoints=[], max_step=0.0, jump_threshold=0.0,
+        avoid_collisions=False,
+    )
+
+
+def trajectory_goal():
+    return SimpleNamespace(trajectory=None, controller_names=[])
+
+
+def pose_message():
+    return SimpleNamespace(
+        position=SimpleNamespace(x=0.0, y=0.0, z=0.0),
+        orientation=SimpleNamespace(x=0.0, y=0.0, z=0.0, w=0.0),
+    )
+
+
+class CartesianMotionTests(unittest.TestCase):
+    SUCCESS = 1
+
+    def setUp(self):
+        self.path = SimpleNamespace(joint_trajectory=SimpleNamespace(
+            joint_names=["first_joint", "second_joint"],
+            points=[
+                SimpleNamespace(positions=[0.1, 0.2]),
+                SimpleNamespace(positions=[0.3, 0.4]),
+            ],
+        ))
+        self.start_state = SimpleNamespace(is_diff=False)
+        self.plan_response = SimpleNamespace(
+            error_code=SimpleNamespace(val=self.SUCCESS), fraction=1.0,
+            solution=self.path, start_state=self.start_state,
+        )
+        self.execute_response = SimpleNamespace(error_code=SimpleNamespace(val=self.SUCCESS))
+        self.planner = Mock()
+        self.planner.wait_for_service.return_value = True
+        self.planner.call_async.return_value = Mock(
+            done=Mock(return_value=True), result=Mock(return_value=self.plan_response),
+        )
+        self.fk_pose = pose_message()
+        self.fk_pose.position.x = 0.4
+        self.fk_pose.position.y = 0.0
+        self.fk_pose.position.z = 0.5
+        self.fk_pose.orientation.w = 1.0
+        fk_response = SimpleNamespace(
+            error_code=SimpleNamespace(val=self.SUCCESS),
+            pose_stamped=[SimpleNamespace(pose=self.fk_pose)],
+        )
+        self.fk_client = Mock()
+        self.fk_client.wait_for_service.return_value = True
+        self.fk_client.call_async.return_value = Mock(
+            done=Mock(return_value=True), result=Mock(return_value=fk_response),
+        )
+        self.goal_handle = Mock()
+        self.goal_handle.accepted = True
+        self.goal_handle.get_result_async.return_value = Mock(
+            done=Mock(return_value=True),
+            result=Mock(return_value=SimpleNamespace(result=self.execute_response)),
+        )
+        self.executor = Mock()
+        self.executor.wait_for_server.return_value = True
+        self.executor.send_goal_async.return_value = Mock(
+            done=Mock(return_value=True), result=Mock(return_value=self.goal_handle),
+        )
+        self.node = Mock()
+        planner_type = SimpleNamespace(Request=cartesian_plan_request)
+        fk_type = SimpleNamespace(Request=fk_request)
+        execute_type = SimpleNamespace(Goal=trajectory_goal)
+        self.node.create_client.side_effect = lambda service, name: (
+            self.planner if service is planner_type else self.fk_client
+        )
+        self.action_client = Mock(return_value=self.executor)
+        self.ros = Mock()
+        self.ros.create_node.return_value = self.node
+        self.modules = patch.dict(sys.modules, {
+            "rclpy": self.ros,
+            "rclpy.action": SimpleNamespace(ActionClient=self.action_client),
+            "geometry_msgs": SimpleNamespace(),
+            "geometry_msgs.msg": SimpleNamespace(Pose=pose_message),
+            "moveit_msgs": SimpleNamespace(),
+            "moveit_msgs.msg": SimpleNamespace(
+                MoveItErrorCodes=SimpleNamespace(SUCCESS=self.SUCCESS),
+            ),
+            "moveit_msgs.action": SimpleNamespace(ExecuteTrajectory=execute_type),
+            "moveit_msgs.srv": SimpleNamespace(
+                GetCartesianPath=planner_type, GetPositionFK=fk_type,
+            ),
+        })
+        self.modules.start()
+        self.addCleanup(self.modules.stop)
+
+    def run_cartesian(self, arguments, confirmation="n", output_format="pretty"):
+        output = io.StringIO()
+        with patch("builtins.input", return_value=confirmation) as prompt, \
+                contextlib.redirect_stdout(output), contextlib.redirect_stderr(io.StringIO()):
+            result = cartesian_motion.main(arguments)
+        return result, output.getvalue(), prompt
+
+    def test_default_request_previews_before_confirming_and_executes_arm_controller(self):
+        def confirm_after_preview():
+            self.assertIn("'fraction': 1.0", stdout.getvalue())
+            self.assertIn("Joints (rad)", stdout.getvalue())
+            self.assertIn("first_joint=0.1000", stdout.getvalue())
+            self.assertIn("0.4000, 0.0000, 0.5000", stdout.getvalue())
+            self.assertEqual(
+                sum(line.startswith("| 1 ") for line in stdout.getvalue().splitlines()), 1,
+            )
+            self.assertEqual(
+                sum(line.startswith("| 2 ") for line in stdout.getvalue().splitlines()), 1,
+            )
+            return "yes"
+
+        stdout = io.StringIO()
+        with patch("builtins.input", side_effect=confirm_after_preview) as prompt, \
+                contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(io.StringIO()):
+            result = cartesian_motion.main(["0.4,0,0.5"])
+
+        self.assertEqual(result, 0)
+        request = self.planner.call_async.call_args.args[0]
+        self.assertEqual(request.header.frame_id, "base_link")
+        self.assertTrue(request.start_state.is_diff)
+        self.assertEqual((request.group_name, request.link_name), ("arm", "sixth_link"))
+        self.assertEqual(request.max_step, 0.01)
+        self.assertEqual(request.jump_threshold, 0.0)
+        self.assertTrue(request.avoid_collisions)
+        self.assertEqual(vars(request.waypoints[0].position), {"x": 0.4, "y": 0.0, "z": 0.5})
+        self.assertEqual(vars(request.waypoints[0].orientation),
+                         {"x": 0.0, "y": 0.0, "z": 0.0, "w": 1.0})
+        self.assertEqual(self.fk_client.call_async.call_count, 2)
+        fk_requests = [call.args[0] for call in self.fk_client.call_async.call_args_list]
+        self.assertEqual([request.robot_state.joint_state.name for request in fk_requests],
+                         [["first_joint", "second_joint"]] * 2)
+        self.assertEqual([request.robot_state.joint_state.position for request in fk_requests],
+                         [[0.1, 0.2], [0.3, 0.4]])
+        self.assertEqual([request.fk_link_names for request in fk_requests],
+                         [["sixth_link"], ["sixth_link"]])
+        prompt.assert_called_once()
+        execute = self.executor.send_goal_async.call_args.args[0]
+        self.assertIs(execute.trajectory, self.path)
+        self.assertEqual(execute.controller_names, ["trajectory_controller"])
+        self.goal_handle.get_result_async.assert_called_once_with()
+        self.action_client.assert_called_once_with(
+            self.node, sys.modules["moveit_msgs.action"].ExecuteTrajectory,
+            "/execute_trajectory",
+        )
+        self.assertIn("'execution': 'succeeded'", stdout.getvalue())
+
+    def test_optional_rotation_normalization_and_overrides(self):
+        result, output, _ = self.run_cartesian([
+            "1,2,3", "--rotation", "0,0,2,2", "--frame", "world", "--group", "custom",
+            "--link", "tool", "--max-step", "0.02", "--jump-threshold", "1.5",
+            "--service", "/cartesian", "--execute-action", "/execute",
+            "--controller", "custom_controller", "--timeout", "3", "--output", "json",
+        ], confirmation="yes")
+        self.assertEqual(result, 0)
+        self.node.create_client.assert_any_call(
+            sys.modules["moveit_msgs.srv"].GetCartesianPath, "/cartesian",
+        )
+        self.planner.wait_for_service.assert_called_once_with(timeout_sec=3.0)
+        request = self.planner.call_async.call_args.args[0]
+        self.assertEqual((request.header.frame_id, request.group_name, request.link_name),
+                         ("world", "custom", "tool"))
+        self.assertAlmostEqual(request.waypoints[0].orientation.z, 2 ** -0.5)
+        self.assertAlmostEqual(request.waypoints[0].orientation.w, 2 ** -0.5)
+        self.assertEqual((request.max_step, request.jump_threshold), (0.02, 1.5))
+        output_records = [json.loads(line) for line in output.splitlines()]
+        self.assertEqual(output_records, [
+            {"fraction": 1.0},
+            {"waypoint": 1,
+             "joints": {"first_joint": 0.1, "second_joint": 0.2},
+             "position": {"x": 0.4, "y": 0.0, "z": 0.5},
+             "orientation": {"x": 0.0, "y": 0.0, "z": 0.0, "w": 1.0}},
+            {"waypoint": 2,
+             "joints": {"first_joint": 0.3, "second_joint": 0.4},
+             "position": {"x": 0.4, "y": 0.0, "z": 0.5},
+             "orientation": {"x": 0.0, "y": 0.0, "z": 0.0, "w": 1.0}},
+            {"execution": "succeeded"},
+        ])
+        self.executor.wait_for_server.assert_called_once_with(timeout_sec=3.0)
+        self.assertEqual(self.executor.send_goal_async.call_args.args[0].controller_names,
+                         ["custom_controller"])
+        self.fk_client.wait_for_service.assert_called_once_with(timeout_sec=3.0)
+
+    def test_declining_never_sends_execution_action(self):
+        for answer in ("", "n", "no", "nope"):
+            with self.subTest(answer=answer):
+                self.executor.reset_mock()
+                self.action_client.reset_mock()
+                self.fk_client.call_async.reset_mock()
+                self.run_cartesian(["0.4,0,0.5"], confirmation=answer)
+                self.executor.send_goal_async.assert_not_called()
+                self.action_client.assert_not_called()
+
+    def test_incomplete_or_failed_paths_are_not_displayed_or_executed(self):
+        for fraction, code in ((0.5, self.SUCCESS), (float("nan"), self.SUCCESS), (1.0, -31)):
+            with self.subTest(fraction=fraction, code=code):
+                self.plan_response.fraction = fraction
+                self.plan_response.error_code.val = code
+                with contextlib.redirect_stderr(io.StringIO()), \
+                        patch("builtins.input") as prompt, \
+                        contextlib.redirect_stdout(io.StringIO()) as output:
+                    self.assertEqual(cartesian_motion.main(["0.4,0,0.5"]), 1)
+                prompt.assert_not_called()
+                self.executor.send_goal_async.assert_not_called()
+                self.assertEqual(output.getvalue(), "")
+        self.node.destroy_node.assert_called()
+        self.ros.shutdown.assert_called()
+
+    def test_fk_failure_prevents_preview_confirmation_and_execution(self):
+        self.fk_client.call_async.return_value.result.return_value.error_code.val = -31
+        with contextlib.redirect_stderr(io.StringIO()), \
+                contextlib.redirect_stdout(io.StringIO()) as output, \
+                patch("builtins.input") as prompt:
+            self.assertEqual(cartesian_motion.main(["0.4,0,0.5"]), 1)
+        self.assertEqual(output.getvalue(), "")
+        prompt.assert_not_called()
+        self.action_client.assert_not_called()
+
+    def test_execution_requires_accepted_goal_and_successful_result(self):
+        with patch("builtins.input", return_value="y"), \
+                contextlib.redirect_stderr(io.StringIO()), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.goal_handle.accepted = False
+            self.assertEqual(cartesian_motion.main(["0.4,0,0.5"]), 1)
+        self.goal_handle.get_result_async.assert_not_called()
+
+        self.goal_handle.accepted = True
+        self.execute_response.error_code.val = -31
+        with patch("builtins.input", return_value="y"), \
+                contextlib.redirect_stderr(io.StringIO()), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(cartesian_motion.main(["0.4,0,0.5"]), 1)
+
+    def test_invalid_rotation_and_step_are_rejected(self):
+        for arguments in (
+            ["0,0,0", "--rotation", "0,0,0,0"],
+            ["0,0,0", "--rotation", "0,0,nan,1"],
+            ["0,0,0", "--max-step", "0"],
+            ["0,0,0", "--jump-threshold", "-1"],
+            ["0,0,0", "--output", "invalid"],
+        ):
+            with self.subTest(arguments=arguments), \
+                    contextlib.redirect_stderr(io.StringIO()), \
+                    self.assertRaises(SystemExit) as error:
+                cartesian_motion.main(arguments)
+            self.assertEqual(error.exception.code, 2)
+        self.node.create_client.assert_not_called()
 
 
 class ServiceTests(unittest.TestCase):
