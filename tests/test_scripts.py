@@ -201,6 +201,17 @@ class CartesianMotionTests(unittest.TestCase):
         self.fk_client.call_async.return_value = Mock(
             done=Mock(return_value=True), result=Mock(return_value=fk_response),
         )
+        self.ik_response = SimpleNamespace(
+            error_code=SimpleNamespace(val=self.SUCCESS),
+            solution=SimpleNamespace(joint_state=SimpleNamespace(
+                name=["second_joint", "first_joint"], position=[0.6, -0.5],
+            )),
+        )
+        self.ik_client = Mock()
+        self.ik_client.wait_for_service.return_value = True
+        self.ik_client.call_async.return_value = Mock(
+            done=Mock(return_value=True), result=Mock(return_value=self.ik_response),
+        )
         self.goal_handle = Mock()
         self.goal_handle.accepted = True
         self.goal_handle.get_result_async.return_value = Mock(
@@ -216,9 +227,11 @@ class CartesianMotionTests(unittest.TestCase):
         planner_type = SimpleNamespace(Request=cartesian_plan_request)
         motion_type = SimpleNamespace(Request=motion_plan_request)
         fk_type = SimpleNamespace(Request=fk_request)
+        ik_type = SimpleNamespace(Request=ik_request)
         execute_type = SimpleNamespace(Goal=trajectory_goal)
         self.node.create_client.side_effect = lambda service, name: (
-            self.fk_client if service is fk_type else self.planner
+            self.fk_client if service is fk_type else
+            self.ik_client if service is ik_type else self.planner
         )
         self.action_client = Mock(return_value=self.executor)
         self.ros = Mock()
@@ -231,20 +244,15 @@ class CartesianMotionTests(unittest.TestCase):
             "moveit_msgs": SimpleNamespace(),
             "moveit_msgs.msg": SimpleNamespace(
                 MoveItErrorCodes=SimpleNamespace(SUCCESS=self.SUCCESS),
-                Constraints=lambda: SimpleNamespace(position_constraints=[], orientation_constraints=[]),
-                PositionConstraint=lambda: SimpleNamespace(
-                    header=SimpleNamespace(frame_id=""),
-                    constraint_region=SimpleNamespace(primitives=[], primitive_poses=[]),
+                Constraints=lambda: SimpleNamespace(
+                    joint_constraints=[], position_constraints=[], orientation_constraints=[],
                 ),
-                OrientationConstraint=lambda: SimpleNamespace(header=SimpleNamespace(frame_id="")),
+                JointConstraint=SimpleNamespace,
             ),
             "moveit_msgs.action": SimpleNamespace(ExecuteTrajectory=execute_type),
             "moveit_msgs.srv": SimpleNamespace(
-                GetCartesianPath=planner_type, GetPositionFK=fk_type, GetMotionPlan=motion_type,
-            ),
-            "shape_msgs": SimpleNamespace(),
-            "shape_msgs.msg": SimpleNamespace(
-                SolidPrimitive=type("SolidPrimitive", (), {"SPHERE": 2}),
+                GetCartesianPath=planner_type, GetPositionFK=fk_type,
+                GetPositionIK=ik_type, GetMotionPlan=motion_type,
             ),
         })
         self.modules.start()
@@ -288,6 +296,7 @@ class CartesianMotionTests(unittest.TestCase):
         self.assertEqual(vars(request.waypoints[0].orientation),
                          {"x": 0.0, "y": 0.0, "z": 0.0, "w": 1.0})
         self.assertEqual(self.fk_client.call_async.call_count, 2)
+        self.ik_client.call_async.assert_not_called()
         fk_requests = [call.args[0] for call in self.fk_client.call_async.call_args_list]
         self.assertEqual([request.robot_state.joint_state.name for request in fk_requests],
                          [["first_joint", "second_joint"]] * 2)
@@ -358,11 +367,12 @@ class CartesianMotionTests(unittest.TestCase):
         self.assertTrue(rows[1].startswith("| 1 "))
         self.assertTrue(rows[-1].startswith(f"| {point_count} "))
 
-    def test_ompl_modes_request_pose_goal_and_preserve_preview_and_execution(self):
+    def test_ompl_modes_request_ik_joint_goal_and_preserve_preview_and_execution(self):
         for mode, planner_id in (("rrt", "RRT"), ("ompl", ""), ("ompl", "RRTConnect")):
             with self.subTest(mode=mode, planner_id=planner_id):
                 self.planner.reset_mock()
                 self.executor.reset_mock()
+                self.ik_client.reset_mock()
                 self.planner.call_async.return_value.result.return_value = SimpleNamespace(
                     motion_plan_response=SimpleNamespace(
                         error_code=SimpleNamespace(val=self.SUCCESS), trajectory=self.path,
@@ -370,7 +380,8 @@ class CartesianMotionTests(unittest.TestCase):
                 )
                 arguments = [
                     "1,2,3", "--planner", mode, "--frame", "world", "--link", "tool",
-                    "--rotation", "0,0,2,2", "--planning-time", "3",
+                    "--group", "custom", "--ik-service", "/ik",
+                    "--rotation", "0,0,2,2", "--planning-time", "3", "--timeout", "2.5",
                 ]
                 if mode == "ompl" and planner_id:
                     arguments += ["--planner-id", planner_id]
@@ -379,33 +390,66 @@ class CartesianMotionTests(unittest.TestCase):
                 self.node.create_client.assert_any_call(
                     sys.modules["moveit_msgs.srv"].GetMotionPlan, "/plan_kinematic_path",
                 )
+                self.node.create_client.assert_any_call(
+                    sys.modules["moveit_msgs.srv"].GetPositionIK, "/ik",
+                )
+                self.ik_client.call_async.assert_called_once()
+                ik = self.ik_client.call_async.call_args.args[0].ik_request
+                self.assertEqual((ik.group_name, ik.ik_link_name), ("custom", "tool"))
+                self.assertEqual(ik.pose_stamped.header.frame_id, "world")
+                self.assertEqual(vars(ik.pose_stamped.pose.position),
+                                 {"x": 1.0, "y": 2.0, "z": 3.0})
+                self.assertAlmostEqual(ik.pose_stamped.pose.orientation.z, 2 ** -0.5)
+                self.assertAlmostEqual(ik.pose_stamped.pose.orientation.w, 2 ** -0.5)
+                self.assertTrue(ik.robot_state.is_diff)
+                self.assertTrue(ik.avoid_collisions)
+                self.assertEqual((ik.timeout.sec, ik.timeout.nanosec), (2, 500_000_000))
                 request = self.planner.call_async.call_args.args[0].motion_plan_request
                 self.assertTrue(request.start_state.is_diff)
                 self.assertEqual((request.group_name, request.pipeline_id, request.planner_id),
-                                 ("arm", "ompl", planner_id))
+                                 ("custom", "ompl", planner_id))
                 self.assertEqual((request.num_planning_attempts, request.allowed_planning_time),
                                  (1, 3.0))
                 goal = request.goal_constraints[0]
-                position = goal.position_constraints[0]
-                orientation = goal.orientation_constraints[0]
-                self.assertEqual((position.header.frame_id, position.link_name), ("world", "tool"))
-                self.assertEqual(position.constraint_region.primitives[0].dimensions, [0.001])
-                self.assertEqual(position.constraint_region.primitives[0].type, 2)
-                self.assertEqual(position.weight, 1.0)
-                self.assertEqual(vars(position.constraint_region.primitive_poses[0].position),
-                                 {"x": 1.0, "y": 2.0, "z": 3.0})
-                self.assertEqual((orientation.header.frame_id, orientation.link_name),
-                                 ("world", "tool"))
-                self.assertAlmostEqual(orientation.orientation.z, 2 ** -0.5)
-                self.assertAlmostEqual(orientation.orientation.w, 2 ** -0.5)
-                self.assertEqual((orientation.absolute_x_axis_tolerance,
-                                  orientation.absolute_y_axis_tolerance,
-                                  orientation.absolute_z_axis_tolerance), (0.01, 0.01, 0.01))
-                self.assertEqual(orientation.weight, 1.0)
+                self.assertEqual(goal.position_constraints, [])
+                self.assertEqual(goal.orientation_constraints, [])
+                self.assertEqual(
+                    [(c.joint_name, c.position, c.tolerance_above, c.tolerance_below, c.weight)
+                     for c in goal.joint_constraints],
+                    [("second_joint", 0.6, 0.0001, 0.0001, 1.0),
+                     ("first_joint", -0.5, 0.0001, 0.0001, 1.0)],
+                )
                 self.assertIn("Joints (rad)", output)
                 self.assertNotIn("'fraction'", output)
                 prompt.assert_called_once()
                 self.assertIs(self.executor.send_goal_async.call_args.args[0].trajectory, self.path)
+
+    def test_ik_failures_never_plan_preview_or_execute(self):
+        cases = ("unavailable", "timeout", "no response", "failure", "empty",
+                 "mismatched", "duplicate", "nonfinite")
+        for case in cases:
+            with self.subTest(case=case):
+                self.ik_client.reset_mock()
+                self.planner.reset_mock()
+                self.ik_client.wait_for_service.return_value = case != "unavailable"
+                future = self.ik_client.call_async.return_value
+                future.done.return_value = case != "timeout"
+                future.result.return_value = None if case == "no response" else self.ik_response
+                self.ik_response.error_code.val = -31 if case == "failure" else self.SUCCESS
+                joint_state = self.ik_response.solution.joint_state
+                joint_state.name = {
+                    "empty": [], "duplicate": ["first_joint", "first_joint"],
+                }.get(case, ["first_joint", "second_joint"])
+                joint_state.position = {
+                    "empty": [], "mismatched": [0.1], "nonfinite": [0.1, float("nan")],
+                }.get(case, [0.1, 0.2])
+                result, output, prompt = self.run_cartesian(["0,0,0", "--planner", "ompl"], "yes")
+                self.assertEqual(result, 1)
+                self.assertEqual(output, "")
+                self.planner.call_async.assert_not_called()
+                self.fk_client.call_async.assert_not_called()
+                self.action_client.assert_not_called()
+                prompt.assert_not_called()
 
     def test_ompl_planning_failure_never_previews_or_executes(self):
         self.planner.call_async.return_value.result.return_value = SimpleNamespace(
