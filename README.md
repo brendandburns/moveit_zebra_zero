@@ -1,0 +1,57 @@
+# Zebra Zero MoveIt scripts
+
+Build the package and source your ROS 2 workspace before running the scripts.
+All scripts use Python 3 and are installed for `ros2 run moveit_zebra_zero`.
+The servo helpers retain their ROS 2 CLI commands and require a running Servo
+node. The kinematics clients require MoveIt's `move_group` node.
+
+## Servo helpers
+
+The former `.sh` scripts are now `.py` scripts with the same base names:
+`activate_joint_jog.py`, `activate_twist.py`, `activate_pose.py`,
+`jog_joint.py`, `servo_pose.py`, `servo_twist.py`, and `servo_status.py`.
+Their command types, topics, and example commands are unchanged.
+`servo_twist.py` forwards arguments to `ros2 topic pub`, for example:
+
+```console
+ros2 run moveit_zebra_zero activate_twist.py
+ros2 run moveit_zebra_zero servo_twist.py --once
+```
+
+Without arguments, `servo_twist.py` publishes continuously, as before.
+`servo_status.py` reads one status code, prints its description, then reads one
+message from `/servo/pause_servo`.
+
+## Forward kinematics
+
+Supply six comma-separated joint angles in radians, ordered from `first_joint`
+through `sixth_joint`. The default service is `/compute_fk`, reference frame is
+`world`, and target link is `sixth_link`.
+
+```console
+ros2 run moveit_zebra_zero forward_kinematics.py 0,1.57,-1.57,0,-1.57,0
+```
+
+## Inverse kinematics
+
+Supply a comma-separated position in metres. Optionally supply a quaternion
+in `x,y,z,w` order using `--rotation`; it is normalized before the request.
+Omitting rotation requests the identity orientation, not unconstrained orientation.
+The default service is `/compute_ik` and planning group is `arm`. Collision
+checking is enabled. Without `--seed`, the request uses MoveIt's current robot
+state; a seed supplies six starting joint angles in the same order as FK.
+
+```console
+ros2 run moveit_zebra_zero inverse_kinematics.py 0.45,0,0.2
+ros2 run moveit_zebra_zero inverse_kinematics.py 0.45,0,0.2 --rotation 0,0.7071,0,0.7071
+```
+
+Both kinematics scripts accept `--service`, `--frame`, `--link`, and `--timeout`
+(seconds, default 10). IK also accepts `--group` and `--seed`.
+For positional lists beginning with a minus sign, use `--` before the list
+(after any options), for example `forward_kinematics.py -- -0.1,0,0,0,0,0`.
+For option lists beginning with a minus sign, use `=`, for example
+`--rotation=-0.7071,0,0,0.7071` or `--seed=-0.1,0,0,0,0,0`.
+Successful calls print the full ROS response, including the FK pose or IK joint
+solution. Invalid input, unavailable services, timeouts, and MoveIt failure codes
+exit nonzero.
