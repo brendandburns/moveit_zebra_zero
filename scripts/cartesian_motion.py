@@ -59,7 +59,7 @@ def print_waypoints(points, output_format):
 
 
 def main(argv=None):
-    parser = output_parser("Plan and optionally execute a Cartesian motion.")
+    parser = output_parser("Plan and optionally execute a motion to an end-effector pose.")
     parser.add_argument("position", type=comma_separated(3), help="Target x,y,z position in metres")
     parser.add_argument(
         "--rotation", type=comma_separated(4), default=[0.0, 0.0, 0.0, 1.0],
@@ -68,7 +68,14 @@ def main(argv=None):
     parser.add_argument("--frame", default="base_link", help="Target pose frame (default: base_link)")
     parser.add_argument("--group", default="arm", help="Planning group (default: arm)")
     parser.add_argument("--link", default="sixth_link", help="End-effector link (default: sixth_link)")
-    parser.add_argument("--service", default="/compute_cartesian_path")
+    parser.add_argument("--planner", choices=("cartesian", "ompl", "rrt"), default="cartesian",
+                        help="Planning mode (default: cartesian)")
+    parser.add_argument("--planner-id",
+                        help="Configured OMPL planner ID (only with --planner ompl)")
+    parser.add_argument("--planning-time", type=positive_float, default=5.0,
+                        help="OMPL planning time budget in seconds (default: 5)")
+    parser.add_argument("--service", default=None,
+                        help="Planning service (defaults to /compute_cartesian_path or /plan_kinematic_path)")
     parser.add_argument("--execute-action", default="/execute_trajectory")
     parser.add_argument("--fk-service", default="/compute_fk",
                         help="Forward-kinematics service used to display the path")
@@ -83,6 +90,10 @@ def main(argv=None):
     parser.add_argument("--timeout", type=positive_float, default=10.0,
                         help="Service discovery and response timeout in seconds")
     args = parser.parse_args(argv)
+    if args.planner_id is not None and args.planner != "ompl":
+        parser.error("--planner-id requires --planner ompl")
+    if args.planner_id is not None and not args.planner_id.strip():
+        parser.error("--planner-id must not be empty")
     if not math.isfinite(args.jump_threshold) or args.jump_threshold < 0:
         parser.error("--jump-threshold must be a finite, nonnegative number")
     rotation_norm = math.hypot(*args.rotation)
@@ -100,56 +111,103 @@ def main(argv=None):
     rclpy.init(args=[])
     node = rclpy.create_node("zebra_cartesian_motion")
     try:
-        planner = node.create_client(GetCartesianPath, args.service)
+        if args.planner == "cartesian":
+            service_name = args.service or "/compute_cartesian_path"
+            service_type = GetCartesianPath
+        else:
+            from moveit_msgs.msg import Constraints, OrientationConstraint, PositionConstraint
+            from moveit_msgs.srv import GetMotionPlan
+            from shape_msgs.msg import SolidPrimitive
+
+            service_name = args.service or "/plan_kinematic_path"
+            service_type = GetMotionPlan
+
+        planner = node.create_client(service_type, service_name)
         if not planner.wait_for_service(timeout_sec=args.timeout):
-            node.get_logger().error(f"Service unavailable: {args.service}")
+            node.get_logger().error(f"Service unavailable: {service_name}")
             return 1
 
-        request = GetCartesianPath.Request()
-        request.header.frame_id = args.frame
-        request.start_state.is_diff = True
-        request.group_name = args.group
-        request.link_name = args.link
         waypoint = Pose()
         waypoint.position.x, waypoint.position.y, waypoint.position.z = args.position
         (waypoint.orientation.x, waypoint.orientation.y,
          waypoint.orientation.z, waypoint.orientation.w) = [
             value / rotation_norm for value in args.rotation
         ]
-        request.waypoints = [waypoint]
-        request.max_step = args.max_step
-        request.jump_threshold = args.jump_threshold
-        request.avoid_collisions = True
+        request = service_type.Request()
+        if args.planner == "cartesian":
+            request.header.frame_id = args.frame
+            request.start_state.is_diff = True
+            request.group_name = args.group
+            request.link_name = args.link
+            request.waypoints = [waypoint]
+            request.max_step = args.max_step
+            request.jump_threshold = args.jump_threshold
+            request.avoid_collisions = True
+        else:
+            motion_request = request.motion_plan_request
+            motion_request.start_state.is_diff = True
+            motion_request.group_name = args.group
+            motion_request.pipeline_id = "ompl"
+            motion_request.planner_id = "RRT" if args.planner == "rrt" else (args.planner_id or "")
+            motion_request.num_planning_attempts = 1
+            motion_request.allowed_planning_time = args.planning_time
+            motion_request.max_velocity_scaling_factor = 1.0
+            motion_request.max_acceleration_scaling_factor = 1.0
+            position_constraint = PositionConstraint()
+            position_constraint.header.frame_id = args.frame
+            position_constraint.link_name = args.link
+            region = SolidPrimitive()
+            region.type = SolidPrimitive.SPHERE
+            region.dimensions = [0.001]
+            position_constraint.constraint_region.primitives = [region]
+            position_constraint.constraint_region.primitive_poses = [waypoint]
+            position_constraint.weight = 1.0
+            orientation_constraint = OrientationConstraint()
+            orientation_constraint.header.frame_id = args.frame
+            orientation_constraint.link_name = args.link
+            orientation_constraint.orientation = waypoint.orientation
+            orientation_constraint.absolute_x_axis_tolerance = 0.01
+            orientation_constraint.absolute_y_axis_tolerance = 0.01
+            orientation_constraint.absolute_z_axis_tolerance = 0.01
+            orientation_constraint.weight = 1.0
+            goal = Constraints()
+            goal.position_constraints = [position_constraint]
+            goal.orientation_constraints = [orientation_constraint]
+            motion_request.goal_constraints = [goal]
 
         plan_future = planner.call_async(request)
         rclpy.spin_until_future_complete(node, plan_future, timeout_sec=args.timeout)
         if not plan_future.done():
-            node.get_logger().error(f"Cartesian planning timed out: {args.service}")
+            node.get_logger().error(f"Planning request timed out: {service_name}")
             return 1
         plan = plan_future.result()
         if plan is None:
-            node.get_logger().error(f"No response from {args.service}")
+            node.get_logger().error(f"No response from {service_name}")
             return 1
-        if plan.error_code.val != MoveItErrorCodes.SUCCESS:
-            node.get_logger().error(f"Cartesian planning failed with code {plan.error_code.val}")
+        result = plan if args.planner == "cartesian" else plan.motion_plan_response
+        if result.error_code.val != MoveItErrorCodes.SUCCESS:
+            node.get_logger().error(f"Planning failed with code {result.error_code.val}")
             return 1
-        if not math.isfinite(plan.fraction) or plan.fraction < 1.0:
+        if args.planner == "cartesian" and (not math.isfinite(plan.fraction) or plan.fraction < 1.0):
             node.get_logger().error(
                 f"Cartesian path is incomplete ({plan.fraction:.1%}); refusing to execute it"
             )
             return 1
 
-        joint_trajectory = plan.solution.joint_trajectory
+        trajectory = plan.solution if args.planner == "cartesian" else result.trajectory
+        joint_trajectory = trajectory.joint_trajectory
         joint_names = list(joint_trajectory.joint_names)
         trajectory_points = list(joint_trajectory.points)
         if not joint_names or not trajectory_points:
-            node.get_logger().error("Cartesian path contains no joint waypoints")
+            node.get_logger().error("Planned path contains no joint waypoints")
             return 1
 
         fk_client = node.create_client(GetPositionFK, args.fk_service)
         if not fk_client.wait_for_service(timeout_sec=args.timeout):
             node.get_logger().error(f"Service unavailable: {args.fk_service}")
             return 1
+        if args.planner == "cartesian":
+            print_output({"fraction": plan.fraction}, args.output)
         waypoint_poses = []
         for index, trajectory_point in enumerate(trajectory_points, start=1):
             if len(trajectory_point.positions) != len(joint_names):
@@ -182,7 +240,6 @@ def main(argv=None):
                 (joint_names, list(trajectory_point.positions), fk_result.pose_stamped[0].pose)
             )
 
-        print_output({"fraction": plan.fraction}, args.output)
         print_waypoints(waypoint_poses, args.output)
         print("Execute this trajectory? [y/N] ", file=sys.stderr, end="", flush=True)
         try:
@@ -198,7 +255,7 @@ def main(argv=None):
             node.get_logger().error(f"Action server unavailable: {args.execute_action}")
             return 1
         execute_request = ExecuteTrajectory.Goal()
-        execute_request.trajectory = plan.solution
+        execute_request.trajectory = trajectory
         execute_request.controller_names = [args.controller]
 
         goal_future = executor.send_goal_async(execute_request)

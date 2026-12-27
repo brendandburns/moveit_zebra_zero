@@ -83,6 +83,11 @@ state to a target position in metres. Rotation is an optional quaternion in
 `x,y,z,w` order and defaults to `0,0,0,1`. The script displays the complete path
 as a table with one row per trajectory waypoint: joint values in radians and
 the end-effector position and orientation computed with forward kinematics.
+The preview does not truncate the path. `--max-step` controls the planner's
+Cartesian sampling density (the default is `0.01` metres). Use a smaller value, such as
+`--max-step 0.001`, to request denser Cartesian sampling. MoveIt may resample
+the trajectory when adding timing, so this does not guarantee more returned
+points.
 Only after this preview does it ask for confirmation. Only `y` or `yes` executes
 the path; all other input, including an empty response, cancels. Incomplete
 paths or FK failures are never executed.
@@ -92,7 +97,25 @@ Execution uses MoveIt's trajectory execution action and the configured default
 ```console
 ros2 run moveit_zebra_zero cartesian_motion.py 0.4,0,0.5
 ros2 run moveit_zebra_zero cartesian_motion.py 0.4,0,0.5 --rotation 0,0,0,1 --output json
+ros2 run moveit_zebra_zero cartesian_motion.py 0.4,0,0.5 --planner rrt
+ros2 run moveit_zebra_zero cartesian_motion.py 0.4,0,0.5 --planner ompl --planner-id RRTConnect
 ```
+
+`--planner cartesian` is the default and plans a straight Cartesian path.
+`--planner rrt` requests OMPL's RRT planner, and `--planner ompl` uses the
+OMPL pipeline's default planner. Set `--planner-id` with `--planner ompl` to
+choose another configured OMPL planner, such as `RRTConnect`, `RRTstar`, or
+`PRM`. The bundled MoveIt launch files register the available OMPL planner
+configurations for `arm`; restart `move_group` after rebuilding. If using a
+different MoveIt configuration, ensure the requested planner is registered:
+MoveIt may otherwise fall back to its default planner.
+
+OMPL plans to the pose in joint space and does **not** guarantee a straight
+Cartesian path. Its goal constraints use a 0.001 m position radius and 0.01 rad
+orientation tolerances. `--planning-time` controls the OMPL planning budget
+(default 5 seconds); use a larger `--timeout` if the service needs more time.
+Both planning modes show the same FK waypoint preview and require confirmation.
+`--max-step` and `--jump-threshold` apply only to Cartesian planning.
 
 The defaults are frame `base_link`, group `arm`, end-effector link `sixth_link`,
 Cartesian step `0.01` metres, collision checking enabled, and disabled joint
