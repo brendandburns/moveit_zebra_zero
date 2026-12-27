@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 
 import math
+import os
 
-from robot_cli import JOINT_NAMES, call_kinematics, comma_separated, kinematics_parser
+from robot_cli import compute_ik, comma_separated, kinematics_parser, message_dict, print_output
 
 
 def main(argv=None):
@@ -18,25 +19,23 @@ def main(argv=None):
     if norm == 0 or not math.isfinite(norm):
         parser.error("Rotation must have a finite, nonzero quaternion norm")
 
-    from moveit_msgs.srv import GetPositionIK
+    os.environ["RCUTILS_LOGGING_USE_STDOUT"] = "0"
+    import rclpy
 
-    request = GetPositionIK.Request()
-    ik = request.ik_request
-    ik.group_name = args.group
-    ik.ik_link_name = args.link
-    ik.pose_stamped.header.frame_id = args.frame
-    position = ik.pose_stamped.pose.position
-    position.x, position.y, position.z = args.position
-    rotation = ik.pose_stamped.pose.orientation
-    rotation.x, rotation.y, rotation.z, rotation.w = [item / norm for item in args.rotation]
-    ik.avoid_collisions = True
-    ik.timeout.sec = int(args.timeout)
-    ik.timeout.nanosec = int((args.timeout - ik.timeout.sec) * 1_000_000_000)
-    ik.robot_state.is_diff = True
-    if args.seed is not None:
-        ik.robot_state.joint_state.name = JOINT_NAMES.copy()
-        ik.robot_state.joint_state.position = args.seed
-    return call_kinematics(GetPositionIK, request, args.service, args.timeout, args.output)
+    rclpy.init(args=[])
+    node = rclpy.create_node("zebra_kinematics_client")
+    try:
+        response = compute_ik(
+            node, args.position, [item / norm for item in args.rotation],
+            args.frame, args.group, args.link, args.service, args.timeout, args.seed,
+        )
+        if response is None:
+            return 1
+        print_output(message_dict(response), args.output)
+        return 0
+    finally:
+        node.destroy_node()
+        rclpy.shutdown()
 
 
 if __name__ == "__main__":

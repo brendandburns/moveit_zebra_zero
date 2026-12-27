@@ -99,6 +99,7 @@ ros2 run moveit_zebra_zero cartesian_motion.py 0.4,0,0.5
 ros2 run moveit_zebra_zero cartesian_motion.py 0.4,0,0.5 --rotation 0,0,0,1 --output json
 ros2 run moveit_zebra_zero cartesian_motion.py 0.4,0,0.5 --planner rrt
 ros2 run moveit_zebra_zero cartesian_motion.py 0.4,0,0.5 --planner ompl --planner-id RRTConnect
+ros2 run moveit_zebra_zero cartesian_motion.py 0.4,0,0.5 --planner ompl --ompl-goal pose
 ```
 
 `--planner cartesian` is the default and plans a straight Cartesian path.
@@ -110,16 +111,20 @@ configurations for `arm`; restart `move_group` after rebuilding. If using a
 different MoveIt configuration, ensure the requested planner is registered:
 MoveIt may otherwise fall back to its default planner.
 
-OMPL calls the collision-aware IK service once for the target pose, then plans
-to the resulting joint configuration with a tolerance of 0.0001 radians per
-joint. It does **not** guarantee a straight Cartesian path. If IK fails, no
+By default, OMPL uses `--ompl-goal joint`: it calls the collision-aware IK
+service once for the target pose, then plans to the resulting joint
+configuration with a tolerance of 0.0001 radians per joint. If IK fails, no
 plan is requested. `--ik-service` overrides the default `/compute_ik` service.
+With `--ompl-goal pose`, MoveIt plans using pose constraints (0.001 m position
+radius and 0.01 rad orientation tolerances) instead of an explicit IK call.
+Both options work with `--planner ompl` and `--planner rrt`, and neither
+guarantees a straight Cartesian path.
 `--planning-time` controls the OMPL planning budget
 (default 5 seconds); use a larger `--timeout` if the service needs more time.
 Both planning modes show the same FK waypoint preview and require confirmation.
 `--max-step` and `--jump-threshold` apply only to Cartesian planning.
 
-The defaults are frame `base_link`, group `arm`, end-effector link `sixth_link`,
+The defaults are frame `world`, group `arm`, end-effector link `sixth_link`,
 Cartesian step `0.01` metres, collision checking enabled, and disabled joint
 jump threshold (`0`). Override them with `--frame`, `--group`, `--link`,
 `--max-step`, `--jump-threshold`, `--service`, `--fk-service`,

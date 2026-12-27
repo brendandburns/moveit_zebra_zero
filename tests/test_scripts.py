@@ -48,8 +48,20 @@ class KinematicsTests(unittest.TestCase):
     def setUp(self):
         self.fk_type = SimpleNamespace(Request=fk_request)
         self.ik_type = SimpleNamespace(Request=ik_request)
+        self.ik_response = SimpleNamespace(error_code=SimpleNamespace(val=1))
+        self.client = Mock()
+        self.client.wait_for_service.return_value = True
+        self.client.call_async.return_value = Mock(
+            done=Mock(return_value=True), result=Mock(return_value=self.ik_response),
+        )
+        self.node = Mock()
+        self.node.create_client.return_value = self.client
+        self.ros = Mock()
+        self.ros.create_node.return_value = self.node
         self.modules = patch.dict(sys.modules, {
+            "rclpy": self.ros,
             "moveit_msgs": SimpleNamespace(),
+            "moveit_msgs.msg": SimpleNamespace(MoveItErrorCodes=SimpleNamespace(SUCCESS=1)),
             "moveit_msgs.srv": SimpleNamespace(
                 GetPositionFK=self.fk_type, GetPositionIK=self.ik_type,
             ),
@@ -77,12 +89,12 @@ class KinematicsTests(unittest.TestCase):
         self.assertEqual(request.robot_state.joint_state.position, [-1, 2, 3, 4, 5, 6])
 
     def test_ik_identity_and_current_state(self):
-        with patch.object(inverse_kinematics, "call_kinematics", return_value=0) as call:
+        with patch.object(inverse_kinematics, "message_dict", return_value={}), \
+                contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(inverse_kinematics.main(["0.45,0,0.2"]), 0)
-        service, request, name, timeout, output = call.call_args.args
-        self.assertIs(service, self.ik_type)
-        self.assertEqual((name, timeout), ("/compute_ik", 10.0))
-        self.assertEqual(output, "pretty")
+        self.node.create_client.assert_called_once_with(self.ik_type, "/compute_ik")
+        self.client.wait_for_service.assert_called_once_with(timeout_sec=10.0)
+        request = self.client.call_async.call_args.args[0]
         ik = request.ik_request
         self.assertEqual((ik.group_name, ik.ik_link_name), ("arm", "sixth_link"))
         self.assertEqual(ik.pose_stamped.header.frame_id, "world")
@@ -94,12 +106,13 @@ class KinematicsTests(unittest.TestCase):
         self.assertTrue(ik.avoid_collisions)
 
     def test_ik_rotation_seed_and_timeout(self):
-        with patch.object(inverse_kinematics, "call_kinematics", return_value=0) as call:
+        with patch.object(inverse_kinematics, "message_dict", return_value={}), \
+                contextlib.redirect_stdout(io.StringIO()):
             inverse_kinematics.main([
                 "1,2,3", "--rotation", "0,2,0,2", "--seed", "1,2,3,4,5,6",
                 "--timeout", "2.5", "--group", "custom",
             ])
-        ik = call.call_args.args[1].ik_request
+        ik = self.client.call_async.call_args.args[0].ik_request
         self.assertEqual(ik.group_name, "custom")
         self.assertAlmostEqual(ik.pose_stamped.pose.orientation.y, 2 ** -0.5)
         self.assertAlmostEqual(ik.pose_stamped.pose.orientation.w, 2 ** -0.5)
@@ -120,20 +133,31 @@ class KinematicsTests(unittest.TestCase):
             (inverse_kinematics, ["1,2,3", "--output", "invalid"]),
         ]
         for module, args in cases:
-            with self.subTest(args=args), patch.object(module, "call_kinematics") as call:
+            function = "call_kinematics" if module is forward_kinematics else "compute_ik"
+            with self.subTest(args=args), patch.object(module, function) as call:
                 with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
                     module.main(args)
                 self.assertEqual(error.exception.code, 2)
                 call.assert_not_called()
 
     def test_kinematics_output_option_is_forwarded(self):
-        for module, values in ((forward_kinematics, "0,0,0,0,0,0"),
-                               (inverse_kinematics, "1,2,3")):
-            for output_format in ("json", "oneline", "pretty"):
-                with self.subTest(module=module.__name__, output_format=output_format):
-                    with patch.object(module, "call_kinematics", return_value=0) as call:
-                        module.main([values, "--output", output_format])
-                    self.assertEqual(call.call_args.args[-1], output_format)
+        for output_format in ("json", "oneline", "pretty"):
+            with self.subTest(output_format=output_format):
+                with patch.object(forward_kinematics, "call_kinematics", return_value=0) as call:
+                    forward_kinematics.main(["0,0,0,0,0,0", "--output", output_format])
+                self.assertEqual(call.call_args.args[-1], output_format)
+                with patch.object(inverse_kinematics, "message_dict", return_value={}), \
+                        patch.object(inverse_kinematics, "print_output") as output:
+                    inverse_kinematics.main(["1,2,3", "--output", output_format])
+                output.assert_called_once_with({}, output_format)
+
+    def test_ik_failure_returns_nonzero_and_shuts_down(self):
+        self.ik_response.error_code.val = -31
+        with patch.object(inverse_kinematics, "print_output") as output:
+            self.assertEqual(inverse_kinematics.main(["1,2,3"]), 1)
+        output.assert_not_called()
+        self.node.destroy_node.assert_called_once()
+        self.ros.shutdown.assert_called_once()
 
 
 def cartesian_plan_request():
@@ -248,11 +272,20 @@ class CartesianMotionTests(unittest.TestCase):
                     joint_constraints=[], position_constraints=[], orientation_constraints=[],
                 ),
                 JointConstraint=SimpleNamespace,
+                PositionConstraint=lambda: SimpleNamespace(
+                    header=SimpleNamespace(frame_id=""),
+                    constraint_region=SimpleNamespace(primitives=[], primitive_poses=[]),
+                ),
+                OrientationConstraint=lambda: SimpleNamespace(header=SimpleNamespace(frame_id="")),
             ),
             "moveit_msgs.action": SimpleNamespace(ExecuteTrajectory=execute_type),
             "moveit_msgs.srv": SimpleNamespace(
                 GetCartesianPath=planner_type, GetPositionFK=fk_type,
                 GetPositionIK=ik_type, GetMotionPlan=motion_type,
+            ),
+            "shape_msgs": SimpleNamespace(),
+            "shape_msgs.msg": SimpleNamespace(
+                SolidPrimitive=type("SolidPrimitive", (), {"SPHERE": 2}),
             ),
         })
         self.modules.start()
@@ -286,7 +319,7 @@ class CartesianMotionTests(unittest.TestCase):
 
         self.assertEqual(result, 0)
         request = self.planner.call_async.call_args.args[0]
-        self.assertEqual(request.header.frame_id, "base_link")
+        self.assertEqual(request.header.frame_id, "world")
         self.assertTrue(request.start_state.is_diff)
         self.assertEqual((request.group_name, request.link_name), ("arm", "sixth_link"))
         self.assertEqual(request.max_step, 0.01)
@@ -304,6 +337,7 @@ class CartesianMotionTests(unittest.TestCase):
                          [[0.1, 0.2], [0.3, 0.4]])
         self.assertEqual([request.fk_link_names for request in fk_requests],
                          [["sixth_link"], ["sixth_link"]])
+        self.assertEqual([request.header.frame_id for request in fk_requests], ["world", "world"])
         prompt.assert_called_once()
         execute = self.executor.send_goal_async.call_args.args[0]
         self.assertIs(execute.trajectory, self.path)
@@ -317,7 +351,7 @@ class CartesianMotionTests(unittest.TestCase):
 
     def test_optional_rotation_normalization_and_overrides(self):
         result, output, _ = self.run_cartesian([
-            "1,2,3", "--rotation", "0,0,2,2", "--frame", "world", "--group", "custom",
+            "1,2,3", "--rotation", "0,0,2,2", "--frame", "base_link", "--group", "custom",
             "--link", "tool", "--max-step", "0.02", "--jump-threshold", "1.5",
             "--service", "/cartesian", "--execute-action", "/execute",
             "--controller", "custom_controller", "--timeout", "3", "--output", "json",
@@ -329,7 +363,7 @@ class CartesianMotionTests(unittest.TestCase):
         self.planner.wait_for_service.assert_called_once_with(timeout_sec=3.0)
         request = self.planner.call_async.call_args.args[0]
         self.assertEqual((request.header.frame_id, request.group_name, request.link_name),
-                         ("world", "custom", "tool"))
+                         ("base_link", "custom", "tool"))
         self.assertAlmostEqual(request.waypoints[0].orientation.z, 2 ** -0.5)
         self.assertAlmostEqual(request.waypoints[0].orientation.w, 2 ** -0.5)
         self.assertEqual((request.max_step, request.jump_threshold), (0.02, 1.5))
@@ -350,6 +384,30 @@ class CartesianMotionTests(unittest.TestCase):
         self.assertEqual(self.executor.send_goal_async.call_args.args[0].controller_names,
                          ["custom_controller"])
         self.fk_client.wait_for_service.assert_called_once_with(timeout_sec=3.0)
+
+    def test_ompl_default_ik_matches_standalone_ik(self):
+        with patch.object(inverse_kinematics, "message_dict", return_value={}), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(inverse_kinematics.main(["1,2,3", "--rotation", "0,0,2,2"]), 0)
+        standalone = self.ik_client.call_async.call_args.args[0].ik_request
+        self.ik_client.reset_mock()
+        self.planner.call_async.return_value.result.return_value = SimpleNamespace(
+            motion_plan_response=SimpleNamespace(
+                error_code=SimpleNamespace(val=self.SUCCESS), trajectory=self.path,
+            ),
+        )
+        result, _, _ = self.run_cartesian(["1,2,3", "--rotation", "0,0,2,2", "--planner", "ompl"])
+        self.assertEqual(result, 0)
+        self.ik_client.call_async.assert_called_once()
+        motion = self.ik_client.call_async.call_args.args[0].ik_request
+        self.assertEqual(standalone.pose_stamped.header.frame_id, "world")
+        self.assertEqual(standalone.pose_stamped.header.frame_id, motion.pose_stamped.header.frame_id)
+        self.assertEqual(vars(standalone.pose_stamped.pose.position), vars(motion.pose_stamped.pose.position))
+        self.assertEqual(vars(standalone.pose_stamped.pose.orientation), vars(motion.pose_stamped.pose.orientation))
+        self.assertEqual((standalone.group_name, standalone.ik_link_name, standalone.avoid_collisions),
+                         (motion.group_name, motion.ik_link_name, motion.avoid_collisions))
+        self.assertEqual(vars(standalone.timeout), vars(motion.timeout))
+        self.assertTrue(standalone.robot_state.is_diff and motion.robot_state.is_diff)
 
     def test_all_planned_waypoints_are_displayed_without_a_point_limit(self):
         point_count = 128
@@ -451,6 +509,39 @@ class CartesianMotionTests(unittest.TestCase):
                 self.action_client.assert_not_called()
                 prompt.assert_not_called()
 
+    def test_ompl_pose_goal_uses_pose_constraints_without_ik(self):
+        for mode in ("ompl", "rrt"):
+            with self.subTest(mode=mode):
+                self.planner.call_async.return_value.result.return_value = SimpleNamespace(
+                    motion_plan_response=SimpleNamespace(
+                        error_code=SimpleNamespace(val=self.SUCCESS), trajectory=self.path,
+                    ),
+                )
+                result, output, prompt = self.run_cartesian([
+                    "1,2,3", "--planner", mode, "--ompl-goal", "pose",
+                    "--frame", "base_link", "--link", "tool", "--rotation", "0,0,2,2",
+                ])
+                self.assertEqual(result, 0)
+                self.ik_client.call_async.assert_not_called()
+                goal = self.planner.call_async.call_args.args[0].motion_plan_request.goal_constraints[0]
+                self.assertEqual(goal.joint_constraints, [])
+                position, orientation = goal.position_constraints[0], goal.orientation_constraints[0]
+                self.assertEqual((position.header.frame_id, position.link_name), ("base_link", "tool"))
+                self.assertEqual(position.constraint_region.primitives[0].type, 2)
+                self.assertEqual(position.constraint_region.primitives[0].dimensions, [0.001])
+                self.assertEqual(vars(position.constraint_region.primitive_poses[0].position),
+                                 {"x": 1.0, "y": 2.0, "z": 3.0})
+                self.assertEqual((orientation.header.frame_id, orientation.link_name),
+                                 ("base_link", "tool"))
+                self.assertAlmostEqual(orientation.orientation.z, 2 ** -0.5)
+                self.assertAlmostEqual(orientation.orientation.w, 2 ** -0.5)
+                self.assertEqual((orientation.absolute_x_axis_tolerance,
+                                  orientation.absolute_y_axis_tolerance,
+                                  orientation.absolute_z_axis_tolerance), (0.01, 0.01, 0.01))
+                self.assertEqual((position.weight, orientation.weight), (1.0, 1.0))
+                self.assertIn("Joints (rad)", output)
+                prompt.assert_called_once()
+
     def test_ompl_planning_failure_never_previews_or_executes(self):
         self.planner.call_async.return_value.result.return_value = SimpleNamespace(
             motion_plan_response=SimpleNamespace(error_code=SimpleNamespace(val=-1)),
@@ -549,6 +640,7 @@ class CartesianMotionTests(unittest.TestCase):
             ["0,0,0", "--planner", "rrt", "--planner-id", "RRT"],
             ["0,0,0", "--planner", "ompl", "--planner-id", ""],
             ["0,0,0", "--planner", "ompl", "--planning-time", "0"],
+            ["0,0,0", "--ompl-goal", "pose"],
         ):
             with self.subTest(arguments=arguments), \
                     contextlib.redirect_stderr(io.StringIO()), \
