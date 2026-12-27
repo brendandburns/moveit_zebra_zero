@@ -126,6 +126,46 @@ def kinematics_parser(description, service):
     return parser
 
 
+def compute_ik(node, position, rotation, frame, group, link, service_name, timeout, seed=None):
+    import rclpy
+    from moveit_msgs.msg import MoveItErrorCodes
+    from moveit_msgs.srv import GetPositionIK
+
+    request = GetPositionIK.Request()
+    ik = request.ik_request
+    ik.group_name = group
+    ik.ik_link_name = link
+    ik.pose_stamped.header.frame_id = frame
+    pose = ik.pose_stamped.pose
+    pose.position.x, pose.position.y, pose.position.z = position
+    pose.orientation.x, pose.orientation.y, pose.orientation.z, pose.orientation.w = rotation
+    ik.avoid_collisions = True
+    ik.timeout.sec = int(timeout)
+    ik.timeout.nanosec = int((timeout - ik.timeout.sec) * 1_000_000_000)
+    ik.robot_state.is_diff = True
+    if seed is not None:
+        ik.robot_state.joint_state.name = JOINT_NAMES.copy()
+        ik.robot_state.joint_state.position = seed
+
+    client = node.create_client(GetPositionIK, service_name)
+    if not client.wait_for_service(timeout_sec=timeout):
+        node.get_logger().error(f"Service unavailable: {service_name}")
+        return None
+    future = client.call_async(request)
+    rclpy.spin_until_future_complete(node, future, timeout_sec=timeout)
+    if not future.done():
+        node.get_logger().error(f"IK request timed out: {service_name}")
+        return None
+    response = future.result()
+    if response is None:
+        node.get_logger().error(f"No response from {service_name}")
+        return None
+    if response.error_code.val != MoveItErrorCodes.SUCCESS:
+        node.get_logger().error(f"IK failed with code {response.error_code.val}")
+        return None
+    return response
+
+
 def call_kinematics(service_type, request, service_name, timeout, output_format="pretty"):
     os.environ["RCUTILS_LOGGING_USE_STDOUT"] = "0"
     import rclpy
