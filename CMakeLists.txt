@@ -14,5 +14,15 @@ install(FILES .setup_assistant DESTINATION share/${PROJECT_NAME})
 
 install(PROGRAMS
   scripts/client.py
+  scripts/activate_joint_jog.py
+  scripts/activate_pose.py
+  scripts/activate_twist.py
+  scripts/jog_joint.py
+  scripts/servo_pose.py
+  scripts/servo_status.py
+  scripts/servo_twist.py
+  scripts/forward_kinematics.py
+  scripts/inverse_kinematics.py
   DESTINATION lib/${PROJECT_NAME}
 )
+install(FILES scripts/robot_cli.py DESTINATION lib/${PROJECT_NAME})
