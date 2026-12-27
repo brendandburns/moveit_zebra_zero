@@ -83,9 +83,8 @@ state to a target position in metres. Rotation is an optional quaternion in
 `x,y,z,w` order and defaults to `0,0,0,1`. The script displays the complete path
 as a table with one row per trajectory waypoint: joint values in radians and
 the end-effector position and orientation computed with forward kinematics.
-The preview reports the planned and displayed waypoint counts; it does not
-truncate the path. `--max-step` controls the planner's Cartesian sampling
-density (the default is `0.01` metres). Use a smaller value, such as
+The preview does not truncate the path. `--max-step` controls the planner's
+Cartesian sampling density (the default is `0.01` metres). Use a smaller value, such as
 `--max-step 0.001`, to request denser Cartesian sampling. MoveIt may resample
 the trajectory when adding timing, so this does not guarantee more returned
 points.

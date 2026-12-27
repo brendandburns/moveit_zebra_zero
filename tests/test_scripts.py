@@ -259,7 +259,7 @@ class CartesianMotionTests(unittest.TestCase):
 
     def test_default_request_previews_before_confirming_and_executes_arm_controller(self):
         def confirm_after_preview():
-            self.assertIn("'planned_waypoints': 2", stdout.getvalue())
+            self.assertIn("'fraction': 1.0", stdout.getvalue())
             self.assertIn("Joints (rad)", stdout.getvalue())
             self.assertIn("first_joint=0.1000", stdout.getvalue())
             self.assertIn("0.4000, 0.0000, 0.5000", stdout.getvalue())
@@ -326,8 +326,7 @@ class CartesianMotionTests(unittest.TestCase):
         self.assertEqual((request.max_step, request.jump_threshold), (0.02, 1.5))
         output_records = [json.loads(line) for line in output.splitlines()]
         self.assertEqual(output_records, [
-            {"fraction": 1.0, "planned_waypoints": 2},
-            {"displayed_waypoints": 2},
+            {"fraction": 1.0},
             {"waypoint": 1,
              "joints": {"first_joint": 0.1, "second_joint": 0.2},
              "position": {"x": 0.4, "y": 0.0, "z": 0.5},
@@ -352,8 +351,8 @@ class CartesianMotionTests(unittest.TestCase):
         result, output, _ = self.run_cartesian(["0.4,0,0.5"])
         self.assertEqual(result, 0)
         self.assertEqual(self.fk_client.call_async.call_count, point_count)
-        self.assertIn(f"'planned_waypoints': {point_count}", output)
-        self.assertIn(f"'displayed_waypoints': {point_count}", output)
+        self.assertNotIn("planned_waypoints", output)
+        self.assertNotIn("displayed_waypoints", output)
         rows = [line for line in output.splitlines() if line.startswith("| ")]
         self.assertEqual(len(rows), point_count + 1)
         self.assertTrue(rows[1].startswith("| 1 "))
@@ -475,7 +474,7 @@ class CartesianMotionTests(unittest.TestCase):
                 contextlib.redirect_stdout(io.StringIO()) as output, \
                 patch("builtins.input") as prompt:
             self.assertEqual(cartesian_motion.main(["0.4,0,0.5"]), 1)
-        self.assertIn("'planned_waypoints': 2", output.getvalue())
+        self.assertIn("'fraction': 1.0", output.getvalue())
         self.assertNotIn("Joints (rad)", output.getvalue())
         prompt.assert_not_called()
         self.action_client.assert_not_called()

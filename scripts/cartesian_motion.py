@@ -206,10 +206,8 @@ def main(argv=None):
         if not fk_client.wait_for_service(timeout_sec=args.timeout):
             node.get_logger().error(f"Service unavailable: {args.fk_service}")
             return 1
-        summary = {"planned_waypoints": len(trajectory_points)}
         if args.planner == "cartesian":
-            summary["fraction"] = plan.fraction
-        print_output(summary, args.output)
+            print_output({"fraction": plan.fraction}, args.output)
         waypoint_poses = []
         for index, trajectory_point in enumerate(trajectory_points, start=1):
             if len(trajectory_point.positions) != len(joint_names):
@@ -242,15 +240,6 @@ def main(argv=None):
                 (joint_names, list(trajectory_point.positions), fk_result.pose_stamped[0].pose)
             )
 
-        if len(waypoint_poses) != len(trajectory_points):
-            node.get_logger().error(
-                f"Prepared {len(waypoint_poses)} of {len(trajectory_points)} Cartesian waypoints"
-            )
-            return 1
-
-        print_output({
-            "displayed_waypoints": len(waypoint_poses),
-        }, args.output)
         print_waypoints(waypoint_poses, args.output)
         print("Execute this trajectory? [y/N] ", file=sys.stderr, end="", flush=True)
         try:
