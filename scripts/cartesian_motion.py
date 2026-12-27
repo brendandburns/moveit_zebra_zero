@@ -79,6 +79,8 @@ def main(argv=None):
     parser.add_argument("--execute-action", default="/execute_trajectory")
     parser.add_argument("--fk-service", default="/compute_fk",
                         help="Forward-kinematics service used to display the path")
+    parser.add_argument("--ik-service", default="/compute_ik",
+                        help="Inverse-kinematics service used for OMPL joint goals")
     parser.add_argument(
         "--controller", default=DEFAULT_CONTROLLER,
         help=f"MoveIt controller name (default: {DEFAULT_CONTROLLER})",
@@ -115,9 +117,8 @@ def main(argv=None):
             service_name = args.service or "/compute_cartesian_path"
             service_type = GetCartesianPath
         else:
-            from moveit_msgs.msg import Constraints, OrientationConstraint, PositionConstraint
-            from moveit_msgs.srv import GetMotionPlan
-            from shape_msgs.msg import SolidPrimitive
+            from moveit_msgs.msg import Constraints, JointConstraint
+            from moveit_msgs.srv import GetMotionPlan, GetPositionIK
 
             service_name = args.service or "/plan_kinematic_path"
             service_type = GetMotionPlan
@@ -144,6 +145,41 @@ def main(argv=None):
             request.jump_threshold = args.jump_threshold
             request.avoid_collisions = True
         else:
+            ik_client = node.create_client(GetPositionIK, args.ik_service)
+            if not ik_client.wait_for_service(timeout_sec=args.timeout):
+                node.get_logger().error(f"Service unavailable: {args.ik_service}")
+                return 1
+            ik_request = GetPositionIK.Request()
+            ik = ik_request.ik_request
+            ik.group_name = args.group
+            ik.ik_link_name = args.link
+            ik.pose_stamped.header.frame_id = args.frame
+            ik.pose_stamped.pose = waypoint
+            ik.robot_state.is_diff = True
+            ik.avoid_collisions = True
+            ik.timeout.sec = int(args.timeout)
+            ik.timeout.nanosec = int((args.timeout - ik.timeout.sec) * 1_000_000_000)
+            ik_future = ik_client.call_async(ik_request)
+            rclpy.spin_until_future_complete(node, ik_future, timeout_sec=args.timeout)
+            if not ik_future.done():
+                node.get_logger().error(f"IK request timed out: {args.ik_service}")
+                return 1
+            ik_result = ik_future.result()
+            if ik_result is None:
+                node.get_logger().error(f"No response from {args.ik_service}")
+                return 1
+            if ik_result.error_code.val != MoveItErrorCodes.SUCCESS:
+                node.get_logger().error(f"IK failed with code {ik_result.error_code.val}")
+                return 1
+            joint_state = ik_result.solution.joint_state
+            names = list(joint_state.name)
+            positions = list(joint_state.position)
+            if (not names or len(names) != len(positions) or
+                    any(not name for name in names) or len(set(names)) != len(names) or
+                    not all(math.isfinite(position) for position in positions)):
+                node.get_logger().error("IK returned an invalid joint solution")
+                return 1
+
             motion_request = request.motion_plan_request
             motion_request.start_state.is_diff = True
             motion_request.group_name = args.group
@@ -153,26 +189,15 @@ def main(argv=None):
             motion_request.allowed_planning_time = args.planning_time
             motion_request.max_velocity_scaling_factor = 1.0
             motion_request.max_acceleration_scaling_factor = 1.0
-            position_constraint = PositionConstraint()
-            position_constraint.header.frame_id = args.frame
-            position_constraint.link_name = args.link
-            region = SolidPrimitive()
-            region.type = SolidPrimitive.SPHERE
-            region.dimensions = [0.001]
-            position_constraint.constraint_region.primitives = [region]
-            position_constraint.constraint_region.primitive_poses = [waypoint]
-            position_constraint.weight = 1.0
-            orientation_constraint = OrientationConstraint()
-            orientation_constraint.header.frame_id = args.frame
-            orientation_constraint.link_name = args.link
-            orientation_constraint.orientation = waypoint.orientation
-            orientation_constraint.absolute_x_axis_tolerance = 0.01
-            orientation_constraint.absolute_y_axis_tolerance = 0.01
-            orientation_constraint.absolute_z_axis_tolerance = 0.01
-            orientation_constraint.weight = 1.0
             goal = Constraints()
-            goal.position_constraints = [position_constraint]
-            goal.orientation_constraints = [orientation_constraint]
+            for name, position in zip(names, positions):
+                constraint = JointConstraint()
+                constraint.joint_name = name
+                constraint.position = position
+                constraint.tolerance_above = 0.0001
+                constraint.tolerance_below = 0.0001
+                constraint.weight = 1.0
+                goal.joint_constraints.append(constraint)
             motion_request.goal_constraints = [goal]
 
         plan_future = planner.call_async(request)

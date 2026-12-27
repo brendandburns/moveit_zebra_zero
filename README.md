@@ -110,9 +110,11 @@ configurations for `arm`; restart `move_group` after rebuilding. If using a
 different MoveIt configuration, ensure the requested planner is registered:
 MoveIt may otherwise fall back to its default planner.
 
-OMPL plans to the pose in joint space and does **not** guarantee a straight
-Cartesian path. Its goal constraints use a 0.001 m position radius and 0.01 rad
-orientation tolerances. `--planning-time` controls the OMPL planning budget
+OMPL calls the collision-aware IK service once for the target pose, then plans
+to the resulting joint configuration with a tolerance of 0.0001 radians per
+joint. It does **not** guarantee a straight Cartesian path. If IK fails, no
+plan is requested. `--ik-service` overrides the default `/compute_ik` service.
+`--planning-time` controls the OMPL planning budget
 (default 5 seconds); use a larger `--timeout` if the service needs more time.
 Both planning modes show the same FK waypoint preview and require confirmation.
 `--max-step` and `--jump-threshold` apply only to Cartesian planning.
